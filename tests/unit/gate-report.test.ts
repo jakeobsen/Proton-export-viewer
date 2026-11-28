@@ -923,9 +923,19 @@ describe('the report', () => {
       ...report,
       probe: { ...report.probe, valid: false, problems: ['no result'] },
     };
-    expect(markdown(withRows(invalid))).toContain(
+    const md = markdown(withRows(invalid));
+    expect(md).toContain(
       "**The probe launch is invalid** (no result): its frame checks and scrolls don't count",
     );
+    // Its measurements are shown, with no verdict on them.
+    expect(md).toContain('before the pick a frame every 16 ms (62.5 Hz)');
+    expect(md).toContain('the next animation frame came at p50');
+    expect(md.split('Not judged: the probe launch is invalid.')).toHaveLength(3);
+    expect(md).not.toContain('Trusted: frames came unthrottled.');
+    expect(md).not.toContain('**prompt**');
+    expect(plain).toContain('Trusted: frames came unthrottled.');
+    expect(plain).toContain('**prompt**');
+    expect(plain).not.toContain('Not judged');
   });
 
   it('reads test counts and the conversation specs from a log', () => {

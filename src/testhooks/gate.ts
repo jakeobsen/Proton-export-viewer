@@ -10,7 +10,6 @@
 // mapped onto it with both processes' timeOrigin. Epoch times (`*Epoch`)
 // line up with what the runner samples from outside.
 
-import { once } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { cpus, release, totalmem } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +22,7 @@ import { IPC, type IndexUpdate, type SourceActionResult } from '../shared/api';
 import type { CardsWindow, EmlFile, IndexTotals, ListPage } from '../shared/index-types';
 import type { LogInput } from '../shared/log/schema';
 import { readConfig, type GateConfig } from './gate-config';
+import { Timeout, boundedCalls, firstLoad, gateBatches, within, type GateCalls } from './gate-wait';
 import type {
   ExpansionItem,
   FirstRows,
@@ -48,8 +48,6 @@ const NOTED = /^(index|source|scan)\./;
 const MAX_MARKS = 5000;
 
 const epoch = (at: number) => performance.timeOrigin + at;
-
-class Timeout extends Error {}
 
 async function until<T>(
   get: () => T | null | Promise<T | null>,
@@ -167,16 +165,9 @@ async function openShell(
   // What the window was created with, before the call below changes it.
   const createdThrottled = contents.getBackgroundThrottling();
   contents.setBackgroundThrottling(false);
-  if (contents.isLoading()) await once(contents, 'did-finish-load');
-  const js = <T>(code: string, ms = config.stepMs): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    return Promise.race([
-      contents.executeJavaScript(code) as Promise<T>,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Timeout(`timed out: shell ${code.slice(0, 60)}`)), ms);
-      }),
-    ]).finally(() => clearTimeout(timer));
-  };
+  await firstLoad(contents, config.stepMs);
+  const js = <T>(code: string, ms = config.stepMs): Promise<T> =>
+    within(contents.executeJavaScript(code) as Promise<T>, ms, `shell ${code.slice(0, 60)}`);
   await until(
     () => js<boolean>('window.__pevTest?.state().generation != null').then((ok) => ok || null),
     config.stepMs,
@@ -284,12 +275,12 @@ async function cadence(
 
 /** The conversation with the most messages, from All Mail's pages. */
 async function largestConversation(
-  ctx: AppContext,
+  calls: GateCalls,
 ): Promise<{ threadId: number; newest: number; count: number } | null> {
   let best: { threadId: number; newest: number; count: number } | null = null;
   let after: ListPage['next'] = null;
   for (let i = 0; i < 10_000; i += 1) {
-    const r = await ctx.sources.queryIndex({ op: 'page', labelId: ALL_MAIL, after, limit: 500 });
+    const r = await calls.queryIndex({ op: 'page', labelId: ALL_MAIL, after, limit: 500 });
     const page = r?.answer as ListPage | undefined;
     if (!page) return best;
     for (const row of page.rows) {
@@ -309,13 +300,13 @@ async function largestConversation(
  * such message files in name order, so the same index gives the same sample.
  */
 async function pickExpansions(
-  ctx: AppContext,
+  calls: GateCalls,
   messages: number,
   sample: NonNullable<GateConfig['sample']>,
 ): Promise<Array<ExpansionItem & { rel: string; size: number }>> {
   const pool: Array<{ rowid: number; rel: string; size: number }> = [];
   for (let rowid = 1; rowid <= messages; rowid += 1) {
-    const r = await ctx.sources.queryIndex({ op: 'eml', rowid });
+    const r = await calls.queryIndex({ op: 'eml', rowid });
     const file = r?.answer as EmlFile | null | undefined;
     if (file?.rel && file.size <= sample.maxBytes)
       pool.push({ rowid, rel: file.rel, size: file.size });
@@ -326,7 +317,7 @@ async function pickExpansions(
   for (const c of shuffled) {
     if (picked.length >= sample.count) break;
     // The card's place in its conversation; `after: 1` reads the card itself.
-    const at = await ctx.sources.queryIndex({
+    const at = await calls.queryIndex({
       op: 'cards',
       follow: [c.rowid],
       threadId: null,
@@ -338,7 +329,7 @@ async function pickExpansions(
     if (!w || w.threadId === null || w.total < 2 || !w.anchorFound || w.anchor === null) continue;
     const index = w.anchor;
     if (index === w.total - 1) continue;
-    const last = await ctx.sources.queryIndex({
+    const last = await calls.queryIndex({
       op: 'cards',
       follow: [c.rowid],
       threadId: w.threadId,
@@ -389,8 +380,8 @@ async function idle(record: Marks, config: GateConfig) {
   };
 }
 
-async function totalsOf(ctx: AppContext) {
-  const r = await ctx.sources.queryIndex({ op: 'totals' });
+async function totalsOf(calls: GateCalls) {
+  const r = await calls.queryIndex({ op: 'totals' });
   return r ? { totals: r.answer as IndexTotals, condition: r.progress.condition } : null;
 }
 
@@ -404,6 +395,7 @@ async function runFresh(
   result: Result,
   probe: boolean,
 ): Promise<void> {
+  const calls = boundedCalls(ctx, config.stepMs);
   const cadences: TimedCadence[] = [await cadence(config, shell, record, 'baseline')];
   result.cadences = cadences;
   if (probe) {
@@ -449,7 +441,7 @@ async function runFresh(
   const indexedAt = await untilIndexed(record, config);
   if (probe) {
     cadences.push(await cadence(config, shell, record, 'check'));
-    const largest = await largestConversation(ctx);
+    const largest = await largestConversation(calls);
     if (largest) {
       await shell.js(
         `window.__pevTest.gate.showConversation(${largest.newest}, ${largest.threadId})`,
@@ -488,11 +480,12 @@ async function runReopen(
   result: Result,
   readyAt: number,
 ): Promise<void> {
+  const calls = boundedCalls(ctx, config.stepMs);
   const armed = await shell.js<boolean>(`window.__pevTest.gate.watchRows(${config.frameMs})`);
   if (!armed) throw new Error('list rows were drawn before the reopen');
   record.phase('reopen');
   const restoreAt = performance.now();
-  const restored = await ctx.sources.restore();
+  const restored = await calls.restore();
   if (restored === null || !ctx.sources.view().active) throw new Error('nothing was reopened');
   const rows = await until(
     async () => {
@@ -542,6 +535,7 @@ async function runOpens(
   record: Marks,
   result: Result,
 ): Promise<void> {
+  const calls = boundedCalls(ctx, config.stepMs);
   const sample = config.sample;
   if (!sample) throw new Error('no sample');
   const cadences: TimedCadence[] = [await cadence(config, shell, record, 'baseline')];
@@ -555,12 +549,12 @@ async function runOpens(
   result.pickedAt = picked.pickedAt();
   result.indexedAt = indexedAt;
   record.phase('sample');
-  const totals = await totalsOf(ctx);
+  const totals = await totalsOf(calls);
   if (!totals) throw new Error('no totals');
-  const items = await pickExpansions(ctx, totals.totals.messages, sample);
+  const items = await pickExpansions(calls, totals.totals.messages, sample);
   result.sample = items.map(({ rel, size, rowid }) => ({ rel, size, rowid }));
   cadences.push(await cadence(config, shell, record, 'check'));
-  const largest = await largestConversation(ctx);
+  const largest = await largestConversation(calls);
   if (largest) {
     await shell.js(
       `window.__pevTest.gate.showConversation(${largest.newest}, ${largest.threadId})`,
@@ -657,6 +651,8 @@ export async function runGate(
       recordBatches: true,
     };
 
+    // Every call into main's sources and core ends by the step deadline.
+    const calls = boundedCalls(ctx, config.stepMs);
     const { appWin, shell, createdThrottled } = await openShell(ctx, config);
     // What the gate window has, read back from it: throttling now, and
     // whether it was created without it (so it draws frames while hidden).
@@ -673,7 +669,7 @@ export async function runGate(
       await runReopen(ctx, config, shell, record, result, readyAt);
     } else {
       // A launch that picks starts with nothing open, as on a fresh profile.
-      const restored = await ctx.sources.restore();
+      const restored = await calls.restore();
       if (restored !== null || ctx.sources.view().active !== null) {
         throw new Error('an export is open: this launch runs only with none');
       }
@@ -681,13 +677,10 @@ export async function runGate(
       else await runFresh(ctx, config, shell, record, result, config.mode === 'probe');
     }
     record.phase('end');
-    const totals = await totalsOf(ctx);
+    const totals = await totalsOf(calls);
     result.totals = totals?.totals ?? null;
     result.condition = totals?.condition ?? null;
-    const batches = await ctx.core
-      .request({ type: 'test', action: 'gate-batches' })
-      .catch(() => null);
-    result.batches = batches?.ok ? (batches.data ?? null) : null;
+    result.batches = await gateBatches(calls);
     result.window = { visible: appWin.win.isVisible(), focused: appWin.win.isFocused() };
     result.ok = true;
   } catch (err) {

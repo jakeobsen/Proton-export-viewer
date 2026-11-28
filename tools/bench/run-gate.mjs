@@ -653,7 +653,10 @@ export function testLogSummary(text) {
 export function markdown(report) {
   const title = report.gate === 'index' ? 'Indexing gate' : 'Cards gate';
   const lines = [`# ${title}`, ''];
-  if (report.probe && report.probe.valid !== true) {
+  // An invalid probe's measurements are shown, but nothing is judged on them.
+  const excluded = report.probe != null && report.probe.valid !== true;
+  const NOT_JUDGED = 'Not judged: the probe launch is invalid.';
+  if (excluded) {
     lines.push(
       `**The probe launch is invalid** (${(report.probe.problems ?? []).join('; ') || 'no result'}): its frame checks and scrolls don't count, so rows that end on a frame end on the DOM change instead.`,
       '',
@@ -674,9 +677,11 @@ export function markdown(report) {
       `**Frame cadence in the hidden window (probe):** before the pick ${c(cadence.baseline)}; after indexing ${c(cadence.check)}. ` +
         `The display reports ${cell(cadence.displayHz)} Hz. ` +
         (differs ? `Frames came at ${shown} Hz, not the display's ${display} Hz. ` : '') +
-        (cadence.trusted
-          ? 'Trusted: frames came unthrottled.'
-          : `**Not trusted:** ${cadence.reasons.join('; ')}.`),
+        (excluded
+          ? NOT_JUDGED
+          : cadence.trusted
+            ? 'Trusted: frames came unthrottled.'
+            : `**Not trusted:** ${cadence.reasons.join('; ')}.`),
       '',
     );
   }
@@ -684,10 +689,12 @@ export function markdown(report) {
   if (raf) {
     lines.push(
       `**Frames in the hidden window:** after a DOM change, the next animation frame came at p50 ${cell(raf.p50)} ms, p95 ${cell(raf.p95)} ms, max ${cell(raf.max)} ms (${raf.samples} changes, ${raf.timeouts} without a frame). ` +
-        `Prompt means p95 ≤ ${cell(raf.thresholdMs)} ms (${LONG_INTERVAL} frame intervals of the probe's cadence) and none missing: **${raf.prompt ? 'prompt' : 'NOT prompt'}**.` +
-        (raf.prompt
-          ? ''
-          : ' Rows that end on a frame end on the DOM change instead and are marked as a proxy that needs a decision.'),
+        (excluded
+          ? NOT_JUDGED
+          : `Prompt means p95 ≤ ${cell(raf.thresholdMs)} ms (${LONG_INTERVAL} frame intervals of the probe's cadence) and none missing: **${raf.prompt ? 'prompt' : 'NOT prompt'}**.` +
+            (raf.prompt
+              ? ''
+              : ' Rows that end on a frame end on the DOM change instead and are marked as a proxy that needs a decision.')),
       '',
     );
   }
