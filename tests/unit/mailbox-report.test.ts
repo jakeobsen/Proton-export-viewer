@@ -22,6 +22,7 @@ const START: IndexProgress = {
   bodiesTotal: 0,
   bodiesFailed: 0,
   bodiesTruncated: 0,
+  changedAt: null,
 };
 const REPORT: IndexReport = {
   messages: 5,

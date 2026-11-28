@@ -68,6 +68,7 @@ import type { ThreadRole } from './pool';
 import {
   IndexWriter,
   StaleBatch,
+  storedTime,
   type ApplyItem,
   type ApplyStats,
   type BodyOrder,
@@ -143,15 +144,24 @@ export interface WriterOpened {
   /** Why it was replaced. */
   mismatch: Mismatch | null;
   phase1Done: boolean;
+  /** When the index's mail data last changed, in ms since the epoch; null if it never recorded it. */
+  changedAt: number | null;
 }
 
-export interface BatchResult extends Phase1Stats {
+/** When the index's mail data last changed, as of the answer's commit. */
+export interface Recorded {
+  changedAt: number | null;
+}
+
+export interface BatchResult extends Phase1Stats, Recorded {
   indexBytes: number;
 }
 
-export interface ApplyResult extends ApplyStats {
+export interface ApplyResult extends ApplyStats, Recorded {
   indexBytes: number;
 }
+
+export type Phase2Result = Phase2Stats & Recorded;
 
 /**
  * Throws INDEX_OVERLAP if a known export overlaps the index folder now, with
@@ -175,6 +185,9 @@ export class WriterState {
   private dbPath = '';
   private walPath = '';
   peakWalBytes = 0;
+
+  /** `clock` gives the time a change is recorded at, in ms since the epoch. */
+  constructor(private readonly clock: () => number = Date.now) {}
 
   open(args: WriterOpen): WriterOpened {
     this.close();
@@ -201,7 +214,7 @@ export class WriterState {
     const db = openDb(args.dbPath);
     try {
       configure(db, 'writer');
-      const uuid = createSchema(db, args.stamp.generation);
+      const uuid = createSchema(db, args.stamp.generation, this.clock());
       return this.ready(db, args, uuid, true, exists, mismatch);
     } catch (err) {
       this.drop(db);
@@ -264,16 +277,23 @@ export class WriterState {
     this.db = db;
     const guard = walGuard(this.walPath);
     const cancel = args.cancel ? new Int32Array(args.cancel) : null;
-    this.writer = new IndexWriter(db, args.stamp, () => {
-      if (cancel && Atomics.load(cancel, 0) !== 0) throw new Cancelled();
-      guard();
-    });
+    const writer = new IndexWriter(
+      db,
+      args.stamp,
+      () => {
+        if (cancel && Atomics.load(cancel, 0) !== 0) throw new Cancelled();
+        guard();
+      },
+      this.clock,
+    );
+    this.writer = writer;
     return {
       uuid,
       created,
       replaced,
       mismatch,
       phase1Done: Number(metaValue(db, META.phase1Done) ?? 0) === 1,
+      changedAt: writer.changedAt,
     };
   }
 
@@ -339,9 +359,10 @@ export class WriterState {
     return result;
   }
 
-  labels(stamp: Stamp, labels: LabelEntry[], stat: string | null): void {
+  labels(stamp: Stamp, labels: LabelEntry[], stat: string | null): Recorded {
     const { writer } = this.need();
     this.commit(() => writer.writeLabels(stamp, labels, stat));
+    return { changedAt: writer.changedAt };
   }
 
   known(): string[] {
@@ -355,13 +376,13 @@ export class WriterState {
   apply(stamp: Stamp, items: ApplyItem[]): ApplyResult {
     const { writer } = this.need();
     const stats = this.commit(() => writer.applyChanges(stamp, items));
-    return { ...stats, indexBytes: familyBytes(this.dbPath) };
+    return { ...stats, changedAt: writer.changedAt, indexBytes: familyBytes(this.dbPath) };
   }
 
   phase1(stamp: Stamp, items: Phase1Item[]): BatchResult {
     const { writer } = this.need();
     const stats = this.commit(() => writer.phase1Batch(stamp, items));
-    return { ...stats, indexBytes: familyBytes(this.dbPath) };
+    return { ...stats, changedAt: writer.changedAt, indexBytes: familyBytes(this.dbPath) };
   }
 
   finish(stamp: Stamp): void {
@@ -379,9 +400,10 @@ export class WriterState {
     return this.need().writer.bodyTodo(rowids);
   }
 
-  phase2(stamp: Stamp, items: Phase2Item[], budget?: number): Phase2Stats {
+  phase2(stamp: Stamp, items: Phase2Item[], budget?: number): Phase2Result {
     const { writer } = this.need();
-    return this.commit(() => writer.phase2Batch(stamp, items, budget));
+    const stats = this.commit(() => writer.phase2Batch(stamp, items, budget));
+    return { ...stats, changedAt: writer.changedAt };
   }
 
   shrink(): void {
@@ -426,18 +448,21 @@ export class QueryState {
    * disk; once it matches, SQLite may create the shared-memory and WAL files
    * beside the database, as for any reader of a WAL database. Another
    * connection's lock held past the timeout throws IndexBusy, never damage.
+   * Answers when the index's mail data last changed.
    */
-  open(dbPath: string, expectedUuid: string, busyMs?: number, revFloor = 0): void {
+  open(dbPath: string, expectedUuid: string, busyMs?: number, revFloor = 0): Recorded {
     this.close();
     // No file: there is no index. A file that isn't this index: a damaged one.
     if (!isFile(dbPath)) throw new Error('NO_INDEX');
     if (!probeSame(dbPath, expectedUuid, busyMs)) throw new Error('INDEX_DAMAGED');
     const db = openDb(dbPath, true);
     let usable: boolean;
+    let changedAt: number | null = null;
     try {
       // Settings first: the identity read waits for a lock as any read does.
       configure(db, 'reader', busyMs);
       usable = sameIdentity(db, expectedUuid);
+      if (usable) changedAt = storedTime(metaValue(db, META.changedAt));
     } catch (err) {
       if (err instanceof IndexBusy || isBusy(err)) {
         db.close();
@@ -453,6 +478,7 @@ export class QueryState {
     // A new connection may see any change: its first snapshot gets a new revision.
     this.rev = Math.max(this.rev, revFloor) + 1;
     this.version = null;
+    return { changedAt };
   }
 
   /** Answers a query from one read snapshot, however many statements it takes. */
@@ -791,8 +817,7 @@ export function threadHandler(role: ThreadRole): (op: string, args: unknown) => 
         case 'open':
           return writer.open(a as unknown as WriterOpen);
         case 'labels':
-          writer.labels(a.stamp as Stamp, a.labels as LabelEntry[], a.stat as string | null);
-          return null;
+          return writer.labels(a.stamp as Stamp, a.labels as LabelEntry[], a.stat as string | null);
         case 'known':
           return writer.known();
         case 'plan':
@@ -856,8 +881,7 @@ export function threadHandler(role: ThreadRole): (op: string, args: unknown) => 
             busyMs?: number;
             revFloor?: number;
           };
-          query.open(a.dbPath, a.expectedUuid, a.busyMs, a.revFloor ?? 0);
-          return null;
+          return query.open(a.dbPath, a.expectedUuid, a.busyMs, a.revFloor ?? 0);
         }
         case 'query':
           return query.run((args as { call: IndexQuery }).call);

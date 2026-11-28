@@ -29,7 +29,16 @@ import {
   type StoredPair,
 } from '../../src/core/index/writer';
 import type { SearchKey, SearchPage, SearchQuery, SearchRow } from '../../src/shared/index-types';
-import { STAMP, checkAgainstScratch, expected, fresh, message, partition } from '../index-helpers';
+import {
+  STAMP,
+  checkAgainstScratch,
+  expected,
+  fresh,
+  message,
+  partition,
+  storedChange,
+  ticking,
+} from '../index-helpers';
 
 // --- A folder of pairs, as reconcile sees it ------------------------------------
 
@@ -165,8 +174,8 @@ class Folder {
   }
 }
 
-function folder(): Folder {
-  const { db, writer } = fresh();
+function folder(clock?: () => number): Folder {
+  const { db, writer } = fresh(clock);
   return new Folder(db, writer);
 }
 
@@ -1276,5 +1285,50 @@ describe('phase 2 results', () => {
     expect(stats).toMatchObject({ stale: true, written: 0 });
     expect(pairRow(f.db, 'a')).toMatchObject({ body_state: BODY_STATE.pending });
     expect(found(f.db, 'words')).toEqual([]);
+  });
+});
+
+describe('the time of a change', () => {
+  it("a reconcile that changes pairs records it; one with nothing to do doesn't", () => {
+    const f = folder(ticking())
+      .add(message('a', ['a']))
+      .add(message('b', ['b']))
+      .add(message('c', ['c']));
+    f.reconcile();
+    /** Applies what a reconcile plan finds now, as one transaction. */
+    const apply = (): ApplyStats => {
+      const scanned = f.scan();
+      const plan = f.writer.planReconcile(scanned.metadata, scanned.eml);
+      return f.writer.applyChanges(
+        STAMP,
+        plan.changes.map((c) => ({ change: c, files: f.files(c.protonId) })),
+      );
+    };
+    let last = f.writer.changedAt!;
+    expect(storedChange(f.db)).toBe(last);
+    const recorded = (stats: ApplyStats, what: string): void => {
+      expect(f.writer.changedAt, what).toBe(last + 1000);
+      expect(storedChange(f.db), what).toBe(last + 1000);
+      last += 1000;
+      expect(stats.skipped, what).toBe(0);
+    };
+    // Only the stored file numbers move: the pair row is rewritten.
+    f.set('a', { dev: 99n });
+    recorded(apply(), 'refresh');
+    f.set('b', { eml: 2 });
+    recorded(apply(), 'message file changed');
+    f.drop('c');
+    recorded(apply(), 'pair gone');
+    f.add(message('d', ['d']));
+    const added = f.writer.planReconcile(f.scan().metadata, f.scan().eml).changes;
+    expect(added.map((c) => [c.protonId, c.fresh])).toEqual([['d', true]]);
+    const registerD = () =>
+      f.writer.applyChanges(STAMP, [{ change: added[0]!, files: f.files('d') }]);
+    recorded(registerD(), 'new pair');
+    // Nothing to do, or only an item the index no longer matches: no time.
+    expect(f.writer.applyChanges(STAMP, []).skipped).toBe(0);
+    expect(registerD()).toMatchObject({ skipped: 1, registered: 0 });
+    expect(f.writer.changedAt).toBe(last);
+    expect(storedChange(f.db)).toBe(last);
   });
 });

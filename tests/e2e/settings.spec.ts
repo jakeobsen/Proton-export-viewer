@@ -16,17 +16,19 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { Page } from '@playwright/test';
 import type { DoneResult, SettingsResult, SourceActionResult } from '../../src/shared/api';
 import { IPC } from '../../src/shared/api';
 import { byteSize } from '../../src/shared/bytes';
 import type { IndexProgress, IndexTotals } from '../../src/shared/index-types';
 import type { SourcesView, Stamp } from '../../src/shared/sources';
-import { homeRelative } from '../../src/main/settings-info';
+import { homeRelative, indexFiles } from '../../src/main/settings-info';
 import { changedAt } from '../../src/renderer/format';
 import { digest } from '../../tools/gen-export/tree.mjs';
 import { writeExport, type WrittenExport } from '../exports';
@@ -143,6 +145,7 @@ test('Settings shows the open export, and Back to mail keeps the folder and the 
 }) => {
   const root = realpathSync(testDir('settings-fields'));
   const written = writeExport(root, { seed: 41, messages: 12 });
+  const openedAt = Date.now();
   const stamp = await openExport(pev, written);
   const indexDir = await pev.main<string>('indexDir');
 
@@ -208,8 +211,9 @@ test('Settings shows the open export, and Back to mail keeps the folder and the 
     runName: written.runName,
     location,
   });
-  const db = statSync(join(indexDir, `${stamp.sourceKey}.sqlite`)).mtimeMs;
-  expect(read.view.index!.updatedAt).toBeGreaterThanOrEqual(Math.floor(db));
+  // The time the index recorded for its last write, made since the export was opened.
+  expect(read.view.index!.updatedAt).toBeGreaterThanOrEqual(openedAt);
+  expect(read.view.index!.updatedAt).toBeLessThanOrEqual(Date.now());
   // Last updated shows that time as the shell words it.
   await expect
     .poll(async () => {
@@ -752,30 +756,130 @@ test('the default message view applies to the next message opened, and the switc
   await checkHidden(pev);
 });
 
+/**
+ * Opens the export again at launch, and reads Last updated once both phases
+ * are done (nothing more is written) and Settings shows the time core reports.
+ */
+async function lastUpdatedAgain(name: string, userData: string, pairs: number): Promise<number> {
+  const app = await launch(name, { userData });
+  try {
+    const seen: { at: number | null } = { at: null };
+    await expect
+      .poll(
+        async () => {
+          const p = (await ask<IndexTotals>(app, { op: 'totals' }))?.progress;
+          if (p?.phase !== 'done' || p.loaded !== pairs || p.bodyPhase !== 'done') return false;
+          const read = await settingsRead(app.page);
+          const shown = read.ok ? (read.view.index?.updatedAt ?? null) : null;
+          if (shown === null || shown !== p.changedAt) return false;
+          seen.at = shown;
+          return true;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    return seen.at!;
+  } finally {
+    await app.close();
+  }
+}
+
 test('Last updated stays as it was when the export opens again with nothing changed', async () => {
   const root = realpathSync(testDir('settings-updated'));
   const written = writeExport(root, { seed: 48, messages: 10 });
-  // Built once; quitting folds the index's log into it.
+  // Built once; the launch may leave the index's log beside it.
   const first = await launch('settings-updated');
   try {
     await openExport(first, written);
   } finally {
     await first.close();
   }
-  /** Opens the export again at launch, and reads Last updated once nothing more is written. */
-  const reopenedAt = async (): Promise<number | null> => {
-    const app = await launch('settings-updated', { userData: first.userData });
-    try {
-      await phase1Done(app, written.pairs);
-      await new Promise((r) => setTimeout(r, 1500));
-      const read = await settingsRead(app.page);
-      if (!read.ok || !read.view.index) throw new Error('no index');
-      return read.view.index.updatedAt;
-    } finally {
-      await app.close();
-    }
-  };
-  const once = await reopenedAt();
+  const once = await lastUpdatedAgain('settings-updated', first.userData, written.pairs);
   expect(once).toEqual(expect.any(Number));
-  expect(await reopenedAt()).toBe(once);
+  expect(await lastUpdatedAgain('settings-updated', first.userData, written.pairs)).toBe(once);
+});
+
+test('Last updated stays as it was when only the index files change on disk', async () => {
+  const root = realpathSync(testDir('settings-folded'));
+  const written = writeExport(root, { seed: 49, messages: 10 });
+  const first = await launch('settings-folded');
+  let indexDir: string | undefined;
+  let sourceKey: string | undefined;
+  try {
+    sourceKey = (await openExport(first, written)).sourceKey;
+    indexDir = await first.main<string>('indexDir');
+  } finally {
+    await first.close();
+  }
+  if (indexDir === undefined || sourceKey === undefined) throw new Error('no index');
+  const dbPath = join(indexDir, `${sourceKey}.sqlite`);
+  const once = await lastUpdatedAgain('settings-folded', first.userData, written.pairs);
+  const fileRule = indexFiles(indexDir, sourceKey, '').updatedAt;
+  const mtime = statSync(dbPath).mtimeMs;
+  // With the app closed: fold the index's log into it, as a later clean close
+  // would, then move the file's time on, so the files' times always move.
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  } finally {
+    db.close();
+  }
+  const later = new Date(Date.now() + 3_600_000);
+  utimesSync(dbPath, later, later);
+  expect(statSync(dbPath).mtimeMs).toBeGreaterThan(mtime);
+  expect(indexFiles(indexDir, sourceKey, '').updatedAt).toBeGreaterThan(fileRule ?? 0);
+  // Settings shows the time the index recorded, not the files' times.
+  expect(await lastUpdatedAgain('settings-folded', first.userData, written.pairs)).toBe(once);
+});
+
+test('Last updated moves to when phase 1 wrote a changed metadata file', async () => {
+  const root = realpathSync(testDir('settings-changed'));
+  const written = writeExport(root, { seed: 50, messages: 10 });
+  const first = await launch('settings-changed');
+  try {
+    await openExport(first, written);
+  } finally {
+    await first.close();
+  }
+  const once = await lastUpdatedAgain('settings-changed', first.userData, written.pairs);
+  const changed = readdirSync(written.run)
+    .filter((n) => n.endsWith('.metadata.json'))
+    .sort()[0]!;
+  const doc = JSON.parse(readFileSync(join(written.run, changed), 'utf8')) as {
+    Payload: Record<string, unknown>;
+  };
+  doc.Payload.Subject = 'Changed on disk';
+  writeFileSync(join(written.run, changed), JSON.stringify(doc));
+
+  const startedAt = Date.now();
+  const app = await launch('settings-changed', { userData: first.userData });
+  try {
+    // The time as of the commit that ended phase 1; phase 2 may move it on later.
+    const seen: { atPhase1: number | null } = { atPhase1: null };
+    await expect
+      .poll(
+        async () => {
+          const p = (await ask<IndexTotals>(app, { op: 'totals' }))?.progress;
+          if (p?.phase !== 'done' || p.loaded !== written.pairs) return false;
+          seen.atPhase1 = p.changedAt;
+          return true;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    const seenAt = Date.now();
+    const atPhase1 = seen.atPhase1 ?? 0;
+    expect(atPhase1).toBeGreaterThan(once);
+    expect(atPhase1).toBeGreaterThanOrEqual(startedAt);
+    expect(atPhase1).toBeLessThanOrEqual(seenAt);
+    // Settings shows it, or a later phase 2 write's time.
+    await expect
+      .poll(async () => {
+        const read = await settingsRead(app.page);
+        return read.ok ? (read.view.index?.updatedAt ?? 0) : 0;
+      })
+      .toBeGreaterThanOrEqual(atPhase1);
+  } finally {
+    await app.close();
+  }
 });

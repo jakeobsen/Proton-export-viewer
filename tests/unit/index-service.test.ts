@@ -45,6 +45,7 @@ import { MAX_ATTACHMENTS } from '../../src/core/index/body';
 import { BODY_STATE, CAPPED, SCHEMA_VERSION } from '../../src/core/index/schema';
 import { validRanges } from '../../src/core/search/ranges';
 import { openDb } from '../../src/core/index/sql';
+import type { Phase2Item } from '../../src/core/index/writer';
 import { ThreadError, TIMEOUT, type IndexThread, type ThreadRole } from '../../src/core/index/pool';
 import type {
   CardsWindow,
@@ -60,7 +61,17 @@ import { sanitizeEvent } from '../../src/shared/log/schema';
 import { RUN_FOLDER } from '../../tools/gen-export/generator.mjs';
 import { digest } from '../../tools/gen-export/tree.mjs';
 import { writeExport } from '../exports';
-import { InlineThread, STAMP, expected, item, message, newPair } from '../index-helpers';
+import {
+  InlineThread,
+  STAMP,
+  expected,
+  filesOf,
+  item,
+  message,
+  newPair,
+  storedChange,
+  ticking,
+} from '../index-helpers';
 import { testDir } from '../paths';
 
 interface Logged {
@@ -365,14 +376,45 @@ describe('phase 1', () => {
     const { run, indexDir } = exportAt('timeout', 40);
     const scan = scanRun(run);
     const slow = [...scan.metadata.keys()][7]!;
-    const h = harness(run, indexDir, { jobMs: 150, metaJob: 10 }, (role, op, args) => {
-      if (role !== 'parse' || op !== 'meta') return false;
-      return (args as { items: Array<{ protonId: string }> }).items.some(
+    const holdsSlow = (args: unknown) =>
+      ((args as { items?: Array<{ protonId: string }> }).items ?? []).some(
         (i) => i.protonId === slow,
       );
-    });
+    // Every parse job is sent with the limit. The in-process threads all run
+    // on this test's one event loop, so a busy machine could hold a healthy
+    // job past 150 ms; only the jobs with the hung file keep the limit here.
+    const limits: Array<[string, number | undefined]> = [];
+    const limitHungOnly = (role: ThreadRole, thread: IndexThread): IndexThread => {
+      if (role !== 'parse') return thread;
+      return {
+        call<T>(op: string, args?: unknown, timeoutMs?: number): Promise<T> {
+          limits.push([op, timeoutMs]);
+          return thread.call<T>(op, args, holdsSlow(args) ? timeoutMs : 0);
+        },
+        stop: () => thread.stop(),
+        get respawns() {
+          return thread.respawns;
+        },
+        get onRespawn() {
+          return thread.onRespawn;
+        },
+        set onRespawn(listener) {
+          thread.onRespawn = listener;
+        },
+      };
+    };
+    const h = harness(
+      run,
+      indexDir,
+      { jobMs: 150, metaJob: 10 },
+      (role, op, args) => role === 'parse' && op === 'meta' && holdsSlow(args),
+      limitHungOnly,
+    );
     await h.service.open(null);
     await h.service.startIndexing(scan);
+    const metaLimits = limits.filter(([op]) => op === 'meta').map(([, ms]) => ms);
+    expect(metaLimits.length).toBeGreaterThan(4);
+    expect(new Set(metaLimits)).toEqual(new Set([150]));
     expect(h.service.progress).toMatchObject({
       phase: 'done',
       loaded: 40,
@@ -2122,5 +2164,87 @@ describe('recent searches', () => {
     await back.service.open(opened.dbUuid);
     expect(recentTexts(await back.service.recent({ op: 'list' }))).toEqual(['beta', 'alpha']);
     await back.service.close();
+  });
+});
+
+describe('the time of a change', () => {
+  it('phase 1 records the time of its batches', () => {
+    const w = new WriterState(ticking());
+    const dbPath = join(testDir('changed-phase1'), 'x.sqlite');
+    const opened = w.open({ dbPath, stamp: STAMP, expectedUuid: null, capBytes: null });
+    const applied = w.apply(
+      STAMP,
+      ['a', 'b'].map((id) => newPair(id)),
+    );
+    expect(applied.changedAt).toBe(opened.changedAt! + 1000);
+    const revs = new Map(applied.revs);
+    const read = item(message('a', ['a']), revs.get('a')!);
+    const unusable = {
+      pair: filesOf('b'),
+      expectedRev: revs.get('b')!,
+      row: null,
+      error: 'META_JSON',
+    };
+    const written = w.phase1(STAMP, [read]);
+    expect(written).toMatchObject({ messages: 1, changedAt: applied.changedAt! + 1000 });
+    // Metadata that couldn't be used is written as failed: a change too.
+    const failed = w.phase1(STAMP, [unusable]);
+    expect(failed).toMatchObject({ failed: 1, changedAt: written.changedAt! + 1000 });
+    // Neither pair waits for these results any more: both dropped, no time.
+    const dropped = w.phase1(STAMP, [read, unusable]);
+    expect(dropped).toMatchObject({ dropped: 2, messages: 0, failed: 0 });
+    expect(dropped.changedAt).toBe(failed.changedAt);
+    expect(storedChange(w.db!)).toBe(failed.changedAt);
+    w.close();
+  });
+
+  it('phase 2 records the time of its batches', () => {
+    const w = new WriterState(ticking());
+    const dbPath = join(testDir('changed-phase2'), 'x.sqlite');
+    w.open({ dbPath, stamp: STAMP, expectedUuid: null, capBytes: null });
+    const revs = new Map(w.apply(STAMP, [newPair('a')]).revs);
+    const placed = w.phase1(STAMP, [item(message('a', ['a']), revs.get('a')!)]);
+    const body: Phase2Item = {
+      protonId: 'a',
+      rev: revs.get('a')!,
+      state: BODY_STATE.indexed,
+      body: 'periwinkle',
+      attachments: [],
+      attachmentText: '',
+      attachmentsCapped: false,
+      error: null,
+    };
+    const written = w.phase2(STAMP, [body]);
+    expect(written).toMatchObject({ written: 1, changedAt: placed.changedAt! + 1000 });
+    // The body no longer waits: dropped, no time.
+    const dropped = w.phase2(STAMP, [body]);
+    expect(dropped).toMatchObject({ written: 0, dropped: 1, changedAt: written.changedAt });
+    expect(storedChange(w.db!)).toBe(written.changedAt);
+    w.close();
+  });
+
+  it('a no-change reopen, a recent search and a check leave the time alone', async () => {
+    const { run, indexDir } = exportAt('changed-none', 10);
+    const first = harness(run, indexDir);
+    const opened = await first.service.open(null);
+    await first.service.startIndexing(scanRun(run));
+    await first.service.close();
+    const stored = (dbPath: string) =>
+      dbRows(dbPath, "SELECT value FROM source_meta WHERE key = 'changed_at'")[0]?.value;
+    const at = stored(first.service.dbPath);
+    expect(at).toEqual(expect.any(Number));
+    // A write recorded now would show a later time.
+    await new Promise((r) => setTimeout(r, 5));
+
+    const again = harness(run, indexDir);
+    await again.service.open(opened.dbUuid);
+    await again.service.startIndexing(scanRun(run));
+    expect(again.service.progress).toMatchObject({ phase: 'done', bodyPhase: 'done' });
+    await again.service.recent({ op: 'record', q: recentQ('alpha'), at: 1 });
+    await again.service.checkEnded();
+    expect(again.threads.find((t) => t.role === 'verify')?.calls).toEqual(['check']);
+    expect(again.service.progress.changedAt).toBe(at);
+    await again.service.close();
+    expect(stored(again.service.dbPath)).toBe(at);
   });
 });
