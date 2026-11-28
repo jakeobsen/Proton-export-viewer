@@ -258,6 +258,22 @@ const emptyApplyStats = (): ApplyStats => ({
   skipped: 0,
 });
 
+/** Labels are written only when labels.json changed, so every write is a change. */
+const labelsChange = (): boolean => true;
+
+/**
+ * Whether a reconcile transaction changed a pair: every item it didn't skip
+ * added, deleted or rewrote one, a refresh of the stored file numbers included.
+ */
+function applied(stats: ApplyStats, items: number): boolean {
+  return items - stats.skipped > 0;
+}
+
+/** Whether a phase 1 transaction wrote a message, or marked one failed or removed. */
+function phase1Changed(stats: Phase1Stats): boolean {
+  return stats.messages + stats.failed + stats.removed > 0;
+}
+
 /** How labels.json is recorded, to tell on reopen whether it changed. */
 export function labelsStatOf(f: FileStat): string {
   return JSON.stringify({ rel: f.rel, size: f.size, mtimeNs: String(f.mtimeNs) });
@@ -411,22 +427,36 @@ const fileValues = (f: FileStat | null): SqlValue[] =>
 
 export class IndexWriter {
   private revSeq: number;
+  private lastChange: number | null;
 
   /**
    * `step` runs before every bounded unit of work inside a transaction (one
    * message, one chunk of a merge, one chunk of labels). It throws to stop the
    * transaction, which is then rolled back. `stamp` is the source and
    * generation this writer works for; a batch with any other is dropped.
+   * `clock` gives the time a change is recorded at, in ms since the epoch.
    */
   constructor(
     private readonly db: Db,
     private readonly stamp: Stamp,
     private readonly step: () => void = () => {},
+    private readonly clock: () => number = Date.now,
   ) {
     this.revSeq = asNumber(metaRow(db, META.revSeq));
+    this.lastChange = storedTime(metaRow(db, META.changedAt));
   }
 
-  private transaction<T>(fn: () => T): T {
+  /** When the index's mail data last changed, as committed; null if it was never recorded. */
+  get changedAt(): number | null {
+    return this.lastChange;
+  }
+
+  /**
+   * Runs `fn` in one write transaction. `changes`, asked once `fn` has run,
+   * says whether it changed the index's mail data; if so, the time is
+   * recorded in the same transaction, and a rollback drops it with the rest.
+   */
+  private transaction<T>(fn: () => T, changes: () => boolean = () => false): T {
     const revBefore = this.revSeq;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -436,7 +466,16 @@ export class IndexWriter {
           .stmt('UPDATE source_meta SET value = ? WHERE key = ?')
           .run(this.revSeq, META.revSeq);
       }
+      const at = changes() ? this.clock() : null;
+      if (at !== null) {
+        this.db
+          .stmt(
+            'INSERT INTO source_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+          )
+          .run(META.changedAt, at);
+      }
       this.db.exec('COMMIT');
+      if (at !== null) this.lastChange = at;
       return result;
     } catch (err) {
       this.revSeq = revBefore;
@@ -486,7 +525,7 @@ export class IndexWriter {
           )
           .run(META.labelsStat, stat);
       }
-    });
+    }, labelsChange);
   }
 
   /**
@@ -564,6 +603,7 @@ export class IndexWriter {
       stats.stale = true;
       return stats;
     }
+    const changed = (): boolean => applied(stats, items.length);
     this.transaction(() => {
       const current = this.db.stmt(
         'SELECT rev, meta_state, error_code, body_state FROM pairs WHERE proton_id = ?',
@@ -641,7 +681,7 @@ export class IndexWriter {
             id,
           );
       }
-    });
+    }, changed);
     return stats;
   }
 
@@ -700,6 +740,7 @@ export class IndexWriter {
       stats.stale = true;
       return stats;
     }
+    const changed = (): boolean => phase1Changed(stats);
     this.transaction(() => {
       const pairOf = this.db.stmt('SELECT rev, file_id, meta_state FROM pairs WHERE proton_id = ?');
       const messageOf = this.db.stmt(
@@ -751,7 +792,7 @@ export class IndexWriter {
           setMeta.run(...fileValues(item.pair.meta), META_STATE.failed, code, id);
         }
       }
-    });
+    }, changed);
     return stats;
   }
 
@@ -837,6 +878,7 @@ export class IndexWriter {
       stats.stale = true;
       return stats;
     }
+    const changed = (): boolean => stats.written > 0;
     this.transaction(() => {
       const target = this.db.stmt(
         `SELECT m.rowid AS rowid, m.capped AS capped, p.rev AS rev, p.file_id AS file_id,
@@ -908,7 +950,7 @@ export class IndexWriter {
         setState.run(item.state, null, item.protonId);
         stats.written += 1;
       }
-    });
+    }, changed);
     return stats;
   }
 
@@ -1288,4 +1330,10 @@ export function textBytes(item: Phase2Item): number {
 
 function metaRow(db: Db, key: string): unknown {
   return db.stmt('SELECT value FROM source_meta WHERE key = ?').get(key)?.value;
+}
+
+/** A stored time in ms since the epoch, or null if there is none that can be used. */
+export function storedTime(value: unknown): number | null {
+  const n = typeof value === 'bigint' ? Number(value) : value;
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : null;
 }
