@@ -126,6 +126,8 @@ interface Active {
   scan: ScanSummary | null;
   /** The state of its index, once core reported it. */
   index: IndexCondition | null;
+  /** When its index's mail data last changed, as core last reported it; null until then. */
+  changedAt: number | null;
   /** Core kept exiting, so it is no longer restarted until the export is opened again. */
   closed: boolean;
 }
@@ -645,6 +647,7 @@ export class SourceManager {
       runs,
       scan: null,
       index,
+      changedAt: null,
       closed: false,
     };
     this.deps.log.info(
@@ -797,7 +800,10 @@ export class SourceManager {
         this.active.source = this.registry.source(source.sourceKey)!;
       }
     }
-    if (this.active && result.progress) this.active.index = result.progress.condition;
+    if (this.active && result.progress) {
+      this.active.index = result.progress.condition;
+      this.active.changedAt = result.progress.changedAt;
+    }
     this.recent.ready(stamp);
     this.deps.log.info('index.opened', { generation: stamp.generation }, { src: stamp.sourceKey });
     this.deps.notify();
@@ -854,6 +860,7 @@ export class SourceManager {
     }
     const changed = active.index !== event.progress.condition;
     active.index = event.progress.condition;
+    active.changedAt = event.progress.changedAt;
     this.deps.indexChanged?.(event.progress);
     // Phase 1 stopped short (core logged why); a damaged index is rebuilt instead.
     if (event.progress.phase === 'failed' && !event.damaged) this.failed(event.stamp, null, null);
@@ -1168,6 +1175,16 @@ export class SourceManager {
   /** The "Keep recent searches" switch of a source the app knows: absent means on. */
   keepsRecent(sourceKey: string): boolean {
     return this.registry.source(sourceKey)?.keepRecentSearches !== false;
+  }
+
+  /**
+   * When the open source's index last changed its mail data, as its index
+   * recorded it; null if that isn't the open source, its index hasn't
+   * reported yet, or the index never recorded it.
+   */
+  changedAt(sourceKey: string): number | null {
+    const active = this.active;
+    return active?.source.sourceKey === sourceKey ? active.changedAt : null;
   }
 
   /**

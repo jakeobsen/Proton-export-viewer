@@ -72,6 +72,7 @@ const PROGRESS: IndexProgress = {
   bodiesTotal: 0,
   bodiesFailed: 0,
   bodiesTruncated: 0,
+  changedAt: null,
 };
 
 class FakeCore implements CoreControl {
@@ -107,6 +108,8 @@ class FakeCore implements CoreControl {
   onExit: ((source: CoreSource | null) => void) | null = null;
   /** The next identify, scan or index open is answered with this failure code. */
   readonly failNext: { identify?: string; scan?: string; index?: string } = {};
+  /** The change time an index open reports. */
+  changedAt: number | null = null;
 
   setSource(source: CoreSource | null) {
     this.next = source && { ...source };
@@ -228,7 +231,11 @@ class FakeCore implements CoreControl {
         ok: true,
         stamp,
         index: { dbUuid: call.dbUuid ?? randomUUID(), created, replaced: false },
-        progress: { ...PROGRESS, condition: rebuild ? 'rebuilding' : created ? 'ok' : 'verifying' },
+        progress: {
+          ...PROGRESS,
+          condition: rebuild ? 'rebuilding' : created ? 'ok' : 'verifying',
+          changedAt: this.changedAt,
+        },
       };
     }
     if (call.type === 'identify') {
@@ -1110,6 +1117,17 @@ const logged = (t: ReturnType<typeof setup>, code: string) =>
     .map((l) => JSON.parse(l) as { code: string; data: unknown })
     .filter((e) => e.code === code)
     .map((e) => e.data);
+
+/** Core's progress event, with the change time its index reports. */
+function changedEvent(stamp: Stamp, changedAt: number | null) {
+  return {
+    type: 'event' as const,
+    event: 'index' as const,
+    stamp,
+    progress: { ...PROGRESS, changedAt },
+    damaged: false,
+  };
+}
 
 /** Core's event that phase 1 stopped short. */
 function phaseFailed(stamp: Stamp, isDamaged = false) {
@@ -2066,5 +2084,36 @@ describe('recent searches', () => {
     t.manager.setKeepRecent(stamp.sourceKey, false, stamp.generation);
     const manager = await t.relaunch(t.manager);
     expect(manager.keepsRecent(stamp.sourceKey)).toBe(false);
+  });
+});
+
+describe('the time its index last changed', () => {
+  it("Settings uses the file rule until the source's index reports a time", async () => {
+    // An index that never recorded one: none, so Settings keeps the file rule.
+    const t = setup('mgr-changed');
+    t.picks.push({ path: tool('mgr-changed-tool'), bookmark: 'bm1' });
+    await t.manager.chooseFolder(null, t.generation());
+    const stamp = t.manager.stamp()!;
+    await indexOpened(t, stamp.generation);
+    expect(t.manager.changedAt(stamp.sourceKey)).toBeNull();
+    // Its first change: the time from then on.
+    t.manager.handleCoreEvent(changedEvent(stamp, 1_800_000_000_000));
+    expect(t.manager.changedAt(stamp.sourceKey)).toBe(1_800_000_000_000);
+    // Another generation's report is not this index's.
+    t.manager.handleCoreEvent(
+      changedEvent({ ...stamp, generation: stamp.generation - 1 }, 1_900_000_000_000),
+    );
+    expect(t.manager.changedAt(stamp.sourceKey)).toBe(1_800_000_000_000);
+    // Only the open source has one.
+    expect(t.manager.changedAt('00000000-0000-4000-8000-0000000000ff')).toBeNull();
+
+    // An index that reports its time when it opens: that time at once.
+    const u = setup('mgr-changed-open');
+    u.core.changedAt = 1_700_000_000_000;
+    u.picks.push({ path: tool('mgr-changed-open-tool'), bookmark: 'bm1' });
+    await u.manager.chooseFolder(null, u.generation());
+    const at = u.manager.stamp()!;
+    await indexOpened(u, at.generation);
+    expect(u.manager.changedAt(at.sourceKey)).toBe(1_700_000_000_000);
   });
 });
