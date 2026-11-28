@@ -789,6 +789,7 @@ export class SourceSession {
           bodiesTotal: 0,
           bodiesFailed: 0,
           bodiesTruncated: 0,
+          changedAt: this.index?.progress.changedAt ?? null,
         },
         false,
       );

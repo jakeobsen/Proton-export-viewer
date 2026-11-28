@@ -110,10 +110,19 @@ export const META = {
   phase1Done: 'phase1_done',
   /** Which labels.json the stored labels came from (see `labelsStatOf`); absent if none. */
   labelsStat: 'labels_stat',
+  /**
+   * When the index's mail data last changed, in ms since the epoch: set when
+   * the index is made, and by every commit that changes what it holds.
+   * Absent in an index made before it was kept.
+   */
+  changedAt: 'changed_at',
 } as const;
 
-/** Creates the schema in an empty database and returns its new identity. */
-export function createSchema(db: Db, generation: number): string {
+/**
+ * Creates the schema in an empty database and returns its new identity.
+ * `now` is when it was made, the first change it records.
+ */
+export function createSchema(db: Db, generation: number, now: number = Date.now()): string {
   const uuid = randomUUID();
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -126,6 +135,7 @@ export function createSchema(db: Db, generation: number): string {
     put.run(META.revSeq, 0);
     put.run(META.generation, generation);
     put.run(META.phase1Done, 0);
+    put.run(META.changedAt, now);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (err) {
