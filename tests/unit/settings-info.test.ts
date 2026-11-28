@@ -112,6 +112,20 @@ describe('indexFiles', () => {
     expect(indexFiles(d, KEY, '').updatedAt).toBe(1_700_000_000_000);
   });
 
+  it('with no stored time, Last updated is the file rule; with one, the stored time', () => {
+    const d = dir();
+    const at = (s: number) => new Date(s * 1000);
+    writeFileSync(join(d, `${KEY}.sqlite`), 'x');
+    utimesSync(join(d, `${KEY}.sqlite`), at(1_700_000_000), at(1_700_000_000));
+    expect(indexFiles(d, KEY, '', null).updatedAt).toBe(1_700_000_000_000);
+    // The time the index recorded, earlier or later than the files' times.
+    expect(indexFiles(d, KEY, '', 1_600_000_000_123).updatedAt).toBe(1_600_000_000_123);
+    expect(indexFiles(d, KEY, '', 1_800_000_000_123)).toMatchObject({
+      bytes: 1,
+      updatedAt: 1_800_000_000_123,
+    });
+  });
+
   it('gives no size or time when there is no index yet', () => {
     const d = dir();
     expect(indexFiles(d, KEY, '')).toEqual({
