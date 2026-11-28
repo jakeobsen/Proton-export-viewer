@@ -756,6 +756,34 @@ test('the default message view applies to the next message opened, and the switc
   await checkHidden(pev);
 });
 
+/**
+ * Opens the export again at launch, and reads Last updated once both phases
+ * are done (nothing more is written) and Settings shows the time core reports.
+ */
+async function lastUpdatedAgain(name: string, userData: string, pairs: number): Promise<number> {
+  const app = await launch(name, { userData });
+  try {
+    const seen: { at: number | null } = { at: null };
+    await expect
+      .poll(
+        async () => {
+          const p = (await ask<IndexTotals>(app, { op: 'totals' }))?.progress;
+          if (p?.phase !== 'done' || p.loaded !== pairs || p.bodyPhase !== 'done') return false;
+          const read = await settingsRead(app.page);
+          const shown = read.ok ? (read.view.index?.updatedAt ?? null) : null;
+          if (shown === null || shown !== p.changedAt) return false;
+          seen.at = shown;
+          return true;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    return seen.at!;
+  } finally {
+    await app.close();
+  }
+}
+
 test('Last updated stays as it was when the export opens again with nothing changed', async () => {
   const root = realpathSync(testDir('settings-updated'));
   const written = writeExport(root, { seed: 48, messages: 10 });
@@ -766,39 +794,10 @@ test('Last updated stays as it was when the export opens again with nothing chan
   } finally {
     await first.close();
   }
-  /** Opens the export again at launch, and reads Last updated once nothing more is written. */
-  const reopenedAt = async (): Promise<number | null> => {
-    const app = await launch('settings-updated', { userData: first.userData });
-    try {
-      await phase1Done(app, written.pairs);
-      await new Promise((r) => setTimeout(r, 1500));
-      const read = await settingsRead(app.page);
-      if (!read.ok || !read.view.index) throw new Error('no index');
-      return read.view.index.updatedAt;
-    } finally {
-      await app.close();
-    }
-  };
-  const once = await reopenedAt();
+  const once = await lastUpdatedAgain('settings-updated', first.userData, written.pairs);
   expect(once).toEqual(expect.any(Number));
-  expect(await reopenedAt()).toBe(once);
+  expect(await lastUpdatedAgain('settings-updated', first.userData, written.pairs)).toBe(once);
 });
-
-/** Opens the export again at launch, and reads Last updated once phase 1 is done and nothing more is written. */
-async function lastUpdatedAgain(name: string, userData: string, pairs: number): Promise<number> {
-  const app = await launch(name, { userData });
-  try {
-    await phase1Done(app, pairs);
-    await new Promise((r) => setTimeout(r, 1500));
-    const read = await settingsRead(app.page);
-    if (!read.ok || !read.view.index || read.view.index.updatedAt === null) {
-      throw new Error('no time');
-    }
-    return read.view.index.updatedAt;
-  } finally {
-    await app.close();
-  }
-}
 
 test('Last updated stays as it was when only the index files change on disk', async () => {
   const root = realpathSync(testDir('settings-folded'));
