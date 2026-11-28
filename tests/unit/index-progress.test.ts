@@ -4,10 +4,16 @@
 // change, timed on the monotonic clock so a wall clock set back never holds
 // it up.
 
+import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { scanRun } from '../../src/core/containment';
 import { IndexService, PROGRESS_MS } from '../../src/core/index/service';
+import { openDb } from '../../src/core/index/sql';
 import type { Logger } from '../../src/shared/log/writer';
-import { InlineThread, STAMP } from '../index-helpers';
+import { writeExport } from '../exports';
+import { InlineThread, STAMP, storedChange } from '../index-helpers';
+import { testDir } from '../paths';
 
 const silent: Logger = { log: () => {}, error: () => {}, warn: () => {}, info: () => {} };
 
@@ -72,5 +78,55 @@ describe('progress reports', () => {
     await s.close();
     vi.advanceTimersByTime(PROGRESS_MS);
     expect(reports).toBe(1);
+  });
+});
+
+describe('the change time in progress', () => {
+  it('progress carries the stored time from open, and the new one after a changing commit', async () => {
+    const dir = testDir('progress-changed');
+    const run = realpathSync(writeExport(join(dir, 'export'), { seed: 7, messages: 10 }).run);
+    const indexDir = join(dir, 'index');
+    const open = () =>
+      new IndexService({
+        indexDir,
+        stamp: STAMP,
+        root: run,
+        log: silent,
+        thread: (role) => new InlineThread(role),
+        isCurrent: () => true,
+      });
+    const stored = (s: IndexService) => {
+      const db = openDb(s.dbPath, true);
+      try {
+        return storedChange(db);
+      } finally {
+        db.close();
+      }
+    };
+    const before = Date.now();
+    const first = open();
+    expect(first.progress.changedAt).toBeNull();
+    const opened = await first.open(null);
+    const made = first.progress.changedAt!;
+    expect(made).toBeGreaterThanOrEqual(before);
+    expect(stored(first)).toBe(made);
+    // Later than the index was made, so a commit can't share its time.
+    await new Promise((r) => setTimeout(r, 5));
+    await first.startIndexing(scanRun(run));
+    expect(first.progress.changedAt).toBeGreaterThan(made);
+    expect(first.progress.changedAt).toBe(stored(first));
+    const at = first.progress.changedAt;
+    await first.close();
+
+    // Opened again: the stored time, before anything is written.
+    const second = open();
+    await second.open(opened.dbUuid);
+    expect(second.progress.changedAt).toBe(at);
+    await second.close();
+    // Read-only, for an unavailable export: the same.
+    const third = open();
+    await third.open(opened.dbUuid, false);
+    expect(third.progress.changedAt).toBe(at);
+    await third.close();
   });
 });

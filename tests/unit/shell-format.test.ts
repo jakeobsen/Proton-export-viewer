@@ -111,6 +111,7 @@ describe("Settings' Status", () => {
     bodiesTotal: 0,
     bodiesFailed: 0,
     bodiesTruncated: 0,
+    changedAt: null,
     ...p,
   });
 
@@ -228,6 +229,7 @@ describe('the full-text share', () => {
     bodiesTotal,
     bodiesFailed: 0,
     bodiesTruncated: 0,
+    changedAt: null,
   });
 
   it('counts files handled before this run and in it, over all, rounded down', () => {
