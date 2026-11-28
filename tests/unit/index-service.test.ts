@@ -2247,4 +2247,37 @@ describe('the time of a change', () => {
     await again.service.close();
     expect(stored(again.service.dbPath)).toBe(at);
   });
+
+  it('progress takes the stored time of each phase 1 commit, before phase 2 writes', async () => {
+    const { run, indexDir } = exportAt('changed-progress', 10);
+    const stored = (dbPath: string) =>
+      dbRows(dbPath, "SELECT value FROM source_meta WHERE key = 'changed_at'")[0]?.value;
+    // Before each write: the time progress shows, and the time the index holds.
+    const seen: Array<{ op: string; shown: number | null; held: unknown }> = [];
+    let service: IndexService | null = null;
+    const { wrap } = recording(async (role, op) => {
+      if (role !== 'writer' || !['labels', 'apply', 'phase1', 'phase2'].includes(op)) return;
+      seen.push({ op, shown: service!.progress.changedAt, held: stored(service!.dbPath) });
+      // Each write commits later than the one before, so no two share a time.
+      await new Promise((r) => setTimeout(r, 3));
+    });
+    const h = harness(run, indexDir, {}, undefined, wrap);
+    service = h.service;
+    await service.open(null);
+    await service.startIndexing(scanRun(run));
+    expect(service.progress).toMatchObject({ phase: 'done', bodyPhase: 'done' });
+    // One batch: registered, then written; phase 2 comes after it.
+    const ops = seen.map((s) => s.op);
+    const written = ops.indexOf('phase1');
+    expect(ops.filter((op) => op === 'phase1')).toHaveLength(1);
+    expect(ops[written - 1]).toBe('apply');
+    const bodies = ops.indexOf('phase2');
+    expect(bodies).toBeGreaterThan(written);
+    // Each write finds progress showing the time of the commit before it.
+    for (const s of seen) expect(s.shown, s.op).toBe(s.held);
+    // Registering the batch moved the time, then writing it did, before phase 2.
+    expect(seen[written]!.held).toBeGreaterThan(seen[written - 1]!.held as number);
+    expect(seen[bodies]!.held).toBeGreaterThan(seen[written]!.held as number);
+    await service.close();
+  });
 });
