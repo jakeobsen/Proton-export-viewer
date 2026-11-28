@@ -102,10 +102,22 @@ export function item(
   return { pair: files, expectedRev: rev, row, error: null };
 }
 
-export function fresh(): { db: Db; writer: IndexWriter } {
+/** A new index in memory; `clock`, if given, is the time its writer records changes at. */
+export function fresh(clock?: () => number): { db: Db; writer: IndexWriter } {
   const db = openDb(':memory:');
-  createSchema(db, STAMP.generation);
-  return { db, writer: new IndexWriter(db, STAMP) };
+  createSchema(db, STAMP.generation, clock?.());
+  return { db, writer: new IndexWriter(db, STAMP, () => {}, clock) };
+}
+
+/** A clock for tests: each reading is a second after the one before. */
+export function ticking(start = 1_800_000_000_000): () => number {
+  let now = start;
+  return () => (now += 1000);
+}
+
+/** The change time the index holds, as stored. */
+export function storedChange(db: Db): unknown {
+  return db.stmt("SELECT value FROM source_meta WHERE key = 'changed_at'").get()?.value;
 }
 
 /** The partition as sorted member lists, independent of conversation IDs. */

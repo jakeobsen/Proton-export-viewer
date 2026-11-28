@@ -67,6 +67,8 @@ import {
   type LabelsJobResult,
   type MetaJobItem,
   type MetaJobResult,
+  type Phase2Result,
+  type Recorded,
   type WriterOpened,
 } from './ops';
 import {
@@ -320,6 +322,7 @@ export class IndexService {
     bodiesTotal: 0,
     bodiesFailed: 0,
     bodiesTruncated: 0,
+    changedAt: null,
   };
   /** How long phase 1 took when it last ran to the end, in ms. */
   took: number | null = null;
@@ -456,6 +459,7 @@ export class IndexService {
     });
     this.writerEntry = this.connections.add({ role: 'writer', dbPath: this.dbPath });
     this.opened = opened;
+    this.progress.changedAt = opened.changedAt;
     // An index of an older schema version is rebuilt like a new one: that's
     // no damage, so it shows the usual indexing state.
     const upgrade = opened.replaced && opened.mismatch === 'schema';
@@ -486,6 +490,7 @@ export class IndexService {
       replaced: false,
       mismatch: null,
       phase1Done: false,
+      changedAt: null,
     };
     this.progress.phase = 'unavailable';
     this.progress.condition = 'verifying';
@@ -522,9 +527,11 @@ export class IndexService {
       revFloor: this.revSeen,
       ...this.busyArg(),
     };
-    this.queryReady ??= query.call('open', args).then(
-      () => {
+    this.queryReady ??= query.call<Recorded>('open', args).then(
+      (opened) => {
         this.queryEntry = this.connections.add({ role: 'query', dbPath: this.dbPath });
+        // Read-only, with no writer: the time the index had when it opened stands.
+        if (!this.writer) this.progress.changedAt = opened.changedAt;
       },
       (err: unknown) => {
         this.queryReady = null;
@@ -794,6 +801,7 @@ export class IndexService {
         if (!this.current()) throw new ThreadError('STALE');
         const result = await writer.call<ApplyResult>('apply', { stamp, items: part });
         if (result.stale) throw new ThreadError('STALE');
+        this.recorded(result);
         this.touch();
       }
       // Pairs the index had that changed; new pairs are counted as they are read.
@@ -930,7 +938,7 @@ export class IndexService {
           );
           throw new ThreadError('STALE');
         }
-        const stats = await writer.call<Phase2Stats>('phase2', {
+        const stats = await writer.call<Phase2Result>('phase2', {
           stamp,
           items: rest,
           budget: this.textBudget,
@@ -939,6 +947,7 @@ export class IndexService {
         const handled = rest.length - stats.rest;
         // The writer always writes the first item: alone, it fits or fails.
         if (handled <= 0) throw new ThreadError('FAILED');
+        this.recorded(stats);
         this.afterBodies(stats, handled);
         rest = rest.slice(handled);
       }
@@ -1073,6 +1082,13 @@ export class IndexService {
     };
   }
 
+  /** Takes the change time a write's answer carries; a new one is reported with the progress. */
+  private recorded(answer: Recorded): void {
+    if (answer.changedAt === this.progress.changedAt) return;
+    this.progress.changedAt = answer.changedAt;
+    this.report();
+  }
+
   private afterBodies(stats: Phase2Stats, handled: number): void {
     this.touch();
     this.progress.bodiesDone += handled;
@@ -1142,6 +1158,7 @@ export class IndexService {
         .call<ApplyResult>('apply', { stamp, items: batch })
         .then((applied) => {
           if (applied.stale) throw new ThreadError('STALE');
+          this.recorded(applied);
           const revs = new Map(applied.revs);
           // A pair the plan saw differently is left alone, as if handled.
           this.progress.loaded += batch.length - revs.size;
@@ -1175,6 +1192,7 @@ export class IndexService {
                 if (__PEV_TEST_HOOKS__ && this.deps.options?.onBatch) {
                   this.deps.options.onBatch(performance.now() - started, result);
                 }
+                this.recorded(result);
                 this.afterBatch(result, items);
               } catch (err) {
                 failure = err;
@@ -1210,7 +1228,9 @@ export class IndexService {
     const stat = ref ? labelsStatOf(fileStat(ref)) : null;
     if (stat === storedStat) return;
     if (!ref) {
-      await writer.call('labels', { stamp: this.deps.stamp, labels: [], stat: null });
+      this.recorded(
+        await writer.call<Recorded>('labels', { stamp: this.deps.stamp, labels: [], stat: null }),
+      );
       return;
     }
     let result: LabelsJobResult;
@@ -1225,11 +1245,13 @@ export class IndexService {
       this.deps.log.warn('index.labels_failed', { reason: reasonOf(result.error ?? '') }, this.src);
       return;
     }
-    await writer.call('labels', {
-      stamp: this.deps.stamp,
-      labels: result.labels,
-      stat: labelsStatOf(fileStat(result.ref)),
-    });
+    this.recorded(
+      await writer.call<Recorded>('labels', {
+        stamp: this.deps.stamp,
+        labels: result.labels,
+        stat: labelsStatOf(fileStat(result.ref)),
+      }),
+    );
   }
 
   /**
