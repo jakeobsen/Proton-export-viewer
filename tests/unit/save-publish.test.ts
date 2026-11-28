@@ -60,6 +60,31 @@ describe('publish', () => {
     }
   });
 
+  it('remembers the file it linked, not one that takes the name after the link', async () => {
+    for (const forceCopy of [false, true]) {
+      const t = setup();
+      const linked: string[] = [];
+      const fs: PublishFs = {
+        ...realPublishFs,
+        link: async (from, to) => {
+          await realPublishFs.link(from, to);
+          linked.push(to);
+        },
+        // Another file has the published name as soon as the link is made.
+        id: (path) =>
+          linked.includes(path) ? { dev: '1', ino: '424242', birth: '1' } : realPublishFs.id(path),
+      };
+      const result = await publish(t.staged, t.dest, 'r.txt', { ...t.options, fs, forceCopy });
+      expect(result).toMatchObject({ ok: true, method: forceCopy ? 'copy' : 'link' });
+      if (!result.ok) continue;
+      const st = lstatSync(result.path, { bigint: true });
+      expect([result.dev, result.ino], `forceCopy ${forceCopy}`).toEqual([
+        st.dev.toString(),
+        st.ino.toString(),
+      ]);
+    }
+  });
+
   it('a file, a folder or a dangling link in the way gives the next number', async () => {
     const t = setup();
     writeFileSync(join(t.dest, 'report.pdf'), 'theirs');
