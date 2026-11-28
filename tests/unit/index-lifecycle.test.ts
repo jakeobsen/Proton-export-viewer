@@ -953,7 +953,69 @@ describe('Forget', () => {
   });
 });
 
+describe('the change time', () => {
+  it('a scan reports the change time of the index opened before it', async () => {
+    const e = exportAt('lc-scan-changed', 6);
+    const c = core({ root: e.run, indexDir: e.indexDir });
+    const opened = await c.openIndex(null);
+    const at = opened.ok ? opened.progress?.changedAt : undefined;
+    expect(at).toEqual(expect.any(Number));
+    expect(await c.send({ type: 'scan', reqId: 9001, stamp: c.stamp })).toMatchObject({ ok: true });
+    const scanning = c.events.filter((ev) => ev.progress.phase === 'scanning');
+    expect(scanning.length).toBeGreaterThan(0);
+    expect(scanning.map((ev) => ev.progress.changedAt)).toEqual(scanning.map(() => at));
+    await c.session.close();
+  });
+});
+
 describe('the writer', () => {
+  it('a new index records when it was made', async () => {
+    const { WriterState } = await import('../../src/core/index/ops');
+    const { STAMP, ticking } = await import('../index-helpers');
+    const dir = realpathSync(testDir('lc-made-at'));
+    const dbPath = join(dir, 'x.sqlite');
+    const clock = ticking();
+    const first = new WriterState(clock);
+    const made = first.open({ dbPath, stamp: STAMP, expectedUuid: null, capBytes: null });
+    expect(made).toMatchObject({ created: true, changedAt: 1_800_000_001_000 });
+    first.close();
+    const stored = () => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return db.prepare("SELECT value FROM source_meta WHERE key = 'changed_at'").get()?.value;
+      } finally {
+        db.close();
+      }
+    };
+    expect(stored()).toBe(1_800_000_001_000);
+    // Opened again: the stored time, not the clock's.
+    const again = new WriterState(clock);
+    expect(
+      again.open({ dbPath, stamp: STAMP, expectedUuid: made.uuid, capBytes: null }),
+    ).toMatchObject({ created: false, changedAt: 1_800_000_001_000 });
+    again.close();
+    // An index that isn't this source's is made again: a new time.
+    const other = new WriterState(clock);
+    const replaced = other.open({
+      dbPath,
+      stamp: STAMP,
+      expectedUuid: '00000000-0000-4000-8000-00000000abcd',
+      capBytes: null,
+    });
+    expect(replaced).toMatchObject({ created: true, replaced: true, changedAt: 1_800_000_002_000 });
+    other.close();
+    // An index made before the time was kept has none.
+    const db = new DatabaseSync(dbPath);
+    db.exec("DELETE FROM source_meta WHERE key = 'changed_at'");
+    db.close();
+    const older = new WriterState(clock);
+    expect(
+      older.open({ dbPath, stamp: STAMP, expectedUuid: replaced.uuid, capBytes: null }),
+    ).toMatchObject({ created: false, changedAt: null });
+    older.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('rolls back the write in flight when the index is torn down', async () => {
     const { WriterState } = await import('../../src/core/index/ops');
     const { newPair, STAMP } = await import('../index-helpers');
