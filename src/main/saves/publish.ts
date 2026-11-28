@@ -169,21 +169,31 @@ export async function publish(
 ): Promise<PublishResult> {
   const fs = options.fs ?? realPublishFs;
   const dropStaged = () => fs.unlink(staged).catch(() => undefined);
-  const done = (path: string, method: 'link' | 'copy'): PublishResult => {
-    let id = { dev: '', ino: '' };
-    try {
-      id = fs.id(path);
-    } catch {
-      // Published, but gone already: Show in Finder finds nothing to show.
-    }
-    return { ok: true, path, method, dev: id.dev, ino: id.ino };
-  };
+  /**
+   * The published file, with the identity of the file linked to its name. A
+   * hard link shares it, so it comes from that file, never from the name,
+   * which another file could take once the link is made. Empty if it couldn't
+   * be read: Show in Finder then finds nothing to show.
+   */
+  const done = (path: string, method: 'link' | 'copy', id: FileId | null): PublishResult => ({
+    ok: true,
+    path,
+    method,
+    dev: id?.dev ?? '',
+    ino: id?.ino ?? '',
+  });
 
   if (!(__PEV_TEST_HOOKS__ && options.forceCopy)) {
+    let stagedId: FileId | null = null;
+    try {
+      stagedId = fs.id(staged);
+    } catch {
+      // Not readable: the link below fails too, and the copy takes over.
+    }
     const linked = await linkFree(fs, staged, dir, name);
     if (linked.ok) {
       await dropStaged();
-      return done(linked.path, 'link');
+      return done(linked.path, 'link', stagedId);
     }
     if ('reason' in linked) {
       await dropStaged();
@@ -206,7 +216,7 @@ export async function publish(
     // no way to read extended attributes. In the sandbox, macOS quarantines
     // every file the app creates, this copy included.
     const linked = await linkFree(fs, partial, dir, name);
-    if (linked.ok) result = done(linked.path, 'copy');
+    if (linked.ok) result = done(linked.path, 'copy', created);
     else if ('reason' in linked) result = { ok: false, reason: linked.reason };
   } catch {
     result = { ok: false, reason: 'publish' };
