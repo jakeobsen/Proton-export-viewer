@@ -18,7 +18,12 @@ export function settingsView(ctx: AppContext): SettingsView {
           sourceKey: active.sourceKey,
           account: active.account,
           runName: active.runName,
-          ...indexFiles(ctx.dirs.index, active.sourceKey, home),
+          ...indexFiles(
+            ctx.dirs.index,
+            active.sourceKey,
+            home,
+            ctx.sources.changedAt(active.sourceKey),
+          ),
           keepRecentSearches: ctx.sources.keepsRecent(active.sourceKey),
         }
       : null,

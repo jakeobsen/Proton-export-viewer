@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { parseLabels, LabelsError } from '../../src/core/index/labels';
 import { SYSTEM_IDS } from '../../src/core/index/ops';
 import { sidebar } from '../../src/core/index/queries';
-import { STAMP, fresh, ingest, message } from '../index-helpers';
+import { STAMP, fresh, ingest, message, storedChange, ticking } from '../index-helpers';
 
 const file = (payload: unknown[]) => JSON.stringify({ Version: 1, Payload: payload });
 
@@ -149,6 +149,22 @@ describe('the sidebar', () => {
       .all()
       .map((r) => String(r.proton_id));
     expect(ids).toEqual(['only']);
+    db.close();
+  });
+});
+
+describe('the time of a change', () => {
+  it('new labels record the time', () => {
+    const { db, writer } = fresh(ticking());
+    const made = writer.changedAt!;
+    expect(storedChange(db)).toBe(made);
+    writer.writeLabels(STAMP, parseLabels(file([{ ID: 'only', Name: 'Only', Type: 1 }])), '{}');
+    expect(writer.changedAt).toBe(made + 1000);
+    expect(storedChange(db)).toBe(made + 1000);
+    // labels.json is gone: so are the stored labels, which is a change too.
+    writer.writeLabels(STAMP, [], null);
+    expect(writer.changedAt).toBe(made + 2000);
+    expect(storedChange(db)).toBe(made + 2000);
     db.close();
   });
 });

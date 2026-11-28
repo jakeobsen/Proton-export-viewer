@@ -567,6 +567,12 @@ export interface IndexProgress {
   bodiesFailed: number;
   /** Message files whose text was cut to the search limit, in this run. */
   bodiesTruncated: number;
+  /**
+   * When the index's mail data last changed, in ms since the epoch, as the
+   * index recorded it; null before the index is open, or for an index made
+   * before it kept the time.
+   */
+  changedAt: number | null;
 }
 
 /** What core reports once a source's index is open. */

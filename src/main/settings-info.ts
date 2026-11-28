@@ -39,12 +39,26 @@ export interface IndexFiles {
   location: string;
   /** The database and its sidecars, regular files only. */
   bytes: number;
-  /** When the database, or its log if it holds anything, last changed, in ms since the epoch. */
+  /**
+   * When the index's mail data last changed, in ms since the epoch: the time
+   * the index recorded, or, without one, when the database or its log (if it
+   * holds anything) last changed on disk.
+   */
   updatedAt: number | null;
 }
 
-/** Looks at one source's index files; `sourceKey` is a registry UUID. */
-export function indexFiles(indexDir: string, sourceKey: string, home: string): IndexFiles {
+/**
+ * Looks at one source's index files; `sourceKey` is a registry UUID.
+ * `recorded` is the change time the index itself reported, if any: the
+ * files' times also move when SQLite folds its log into the database, with
+ * nothing changed, so they are used only when there is none.
+ */
+export function indexFiles(
+  indexDir: string,
+  sourceKey: string,
+  home: string,
+  recorded: number | null = null,
+): IndexFiles {
   let bytes = 0;
   let updatedAt: number | null = null;
   for (const suffix of FAMILY) {
@@ -64,7 +78,7 @@ export function indexFiles(indexDir: string, sourceKey: string, home: string): I
   return {
     location: homeRelative(join(indexDir, `${sourceKey}.sqlite`), home),
     bytes,
-    updatedAt: updatedAt === null ? null : Math.floor(updatedAt),
+    updatedAt: recorded ?? (updatedAt === null ? null : Math.floor(updatedAt)),
   };
 }
 
